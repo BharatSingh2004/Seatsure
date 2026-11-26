@@ -1,0 +1,186 @@
+// Prisma schema for the Event Ticket Booking system.
+// Table and column names are snake_case in PostgreSQL (@@map / @map).
+// CHECK constraints are not supported by Prisma's schema language, so they
+// live in the SQL migration file prisma/migrations/*_init/migration.sql.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  ORGANISER
+  ADMIN
+}
+
+enum EventStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum SeatStatus {
+  AVAILABLE
+  BOOKED
+}
+
+enum BookingStatus {
+  CONFIRMED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  SUCCESS
+  FAILED
+  REFUNDED
+}
+
+model User {
+  id           Int      @id @default(autoincrement())
+  name         String   @db.VarChar(100)
+  email        String   @unique @db.VarChar(255)
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  role         Role     @default(USER)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  events        Event[]        @relation("OrganiserEvents")
+  bookings      Booking[]
+  refreshTokens RefreshToken[]
+
+  @@map("users")
+}
+
+// One row per issued refresh token (stored hashed). Lets us rotate tokens
+// and revoke them on logout.
+model RefreshToken {
+  id        Int       @id @default(autoincrement())
+  userId    Int       @map("user_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(128)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model Venue {
+  id        Int      @id @default(autoincrement())
+  name      String   @db.VarChar(150)
+  address   String   @db.VarChar(255)
+  city      String   @db.VarChar(100)
+  capacity  Int
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  events Event[]
+
+  @@unique([name, city])
+  @@index([city]) // supports "events in <city>" filter (join venues -> events)
+  @@map("venues")
+}
+
+model Event {
+  id          Int         @id @default(autoincrement())
+  title       String      @db.VarChar(200)
+  description String      @default("") @db.Text
+  category    String      @db.VarChar(50)
+  startsAt    DateTime    @map("starts_at") @db.Timestamptz(6)
+  price       Decimal     @db.Decimal(10, 2)
+  totalSeats  Int         @map("total_seats")
+  // DELIBERATE DENORMALIZATION: seats_left could be derived with
+  // COUNT(*) FROM seats WHERE status='AVAILABLE'. We store it so the events
+  // list does not need an aggregate per row. It is only changed inside the
+  // booking/cancel transactions and is guarded by CHECK constraints.
+  seatsLeft   Int         @map("seats_left")
+  status      EventStatus @default(PENDING)
+  venueId     Int         @map("venue_id")
+  organiserId Int         @map("organiser_id")
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  venue     Venue     @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  organiser User      @relation("OrganiserEvents", fields: [organiserId], references: [id], onDelete: Restrict)
+  seats     Seat[]
+  bookings  Booking[]
+
+  @@index([startsAt]) // date filter + default sort
+  @@index([status, startsAt]) // public list: WHERE status='APPROVED' ORDER BY starts_at
+  @@index([venueId]) // FK index, used by the city join
+  @@index([organiserId]) // organiser dashboard
+  @@map("events")
+}
+
+model Seat {
+  id        Int        @id @default(autoincrement())
+  eventId   Int        @map("event_id")
+  label     String     @db.VarChar(10) // e.g. "A1"
+  rowLabel  String     @map("row_label") @db.VarChar(5)
+  seatNo    Int        @map("seat_no")
+  status    SeatStatus @default(AVAILABLE)
+
+  event        Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  bookingSeats BookingSeat[]
+
+  @@unique([eventId, label]) // one "A1" per event
+  @@map("seats")
+}
+
+model Booking {
+  id             Int           @id @default(autoincrement())
+  userId         Int           @map("user_id")
+  eventId        Int           @map("event_id")
+  status         BookingStatus @default(CONFIRMED)
+  totalAmount    Decimal       @map("total_amount") @db.Decimal(10, 2)
+  idempotencyKey String?       @unique @map("idempotency_key") @db.VarChar(100)
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  cancelledAt    DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  event        Event         @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  bookingSeats BookingSeat[]
+  payment      Payment?
+
+  @@index([userId, createdAt]) // "my bookings" page
+  @@index([eventId])
+  @@map("bookings")
+}
+
+// Junction table that resolves the M:N between bookings and seats.
+// (A booking has many seats; over time a seat can appear in many bookings,
+// e.g. booked, cancelled, then booked again.)
+model BookingSeat {
+  bookingId Int     @map("booking_id")
+  seatId    Int     @map("seat_id")
+  price     Decimal @db.Decimal(10, 2) // price paid for this seat at booking time
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  seat    Seat    @relation(fields: [seatId], references: [id], onDelete: Restrict)
+
+  @@id([bookingId, seatId])
+  @@index([seatId])
+  @@map("booking_seats")
+}
+
+// 1:1 with bookings (booking_id is UNIQUE).
+model Payment {
+  id             Int           @id @default(autoincrement())
+  bookingId      Int           @unique @map("booking_id")
+  amount         Decimal       @db.Decimal(10, 2)
+  method         String        @db.VarChar(20)
+  status         PaymentStatus
+  transactionRef String        @unique @map("transaction_ref") @db.VarChar(64)
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("payments")
+}

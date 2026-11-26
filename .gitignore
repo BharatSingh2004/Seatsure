@@ -1,0 +1,19 @@
+# dependencies
+node_modules/
+
+# secrets: NEVER commit real env files (see backend/.env.example)
+.env
+.env.*
+!.env.example
+
+# build output
+dist/
+build/
+coverage/
+
+# logs and OS files
+*.log
+npm-debug.log*
+.DS_Store
+.vscode/
+.idea/
